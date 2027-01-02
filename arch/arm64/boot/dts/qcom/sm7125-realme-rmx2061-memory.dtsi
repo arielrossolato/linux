@@ -100,5 +100,15 @@
 			qcom,client-id = <1>;
 			qcom,vmid = <QCOM_SCM_VMID_MSS_MSA>;
 		};
+
+		/* Stock pstore/ramoops carveout preserved across warm resets */
+		ramoops@b7e00000 {
+			compatible = "ramoops";
+			reg = <0x0 0xb7e00000 0x0 0x400000>;
+			record-size = <0x40000>;
+			console-size = <0x40000>;
+			pmsg-size = <0x200000>;
+			no-map;
+		};
 	};
 };

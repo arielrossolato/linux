@@ -1030,18 +1030,22 @@
 		try-power-role = "sink";
 		self-powered;
 
-		op-sink-microwatt = <18000000>;
+		op-sink-microwatt = <15000000>;
 
 		source-pdos = <PDO_FIXED(5000, 1500,
 					 PDO_FIXED_DUAL_ROLE |
 					 PDO_FIXED_USB_COMM |
 					 PDO_FIXED_DATA_SWAP)>;
 
+		/*
+		 * Single-cell VOOC 4.0 board: hardware VBUS OVP trips around
+		 * 5.8 V and downstream oplus_chg_set_pd_config() selects
+		 * 5 V / 3 A only; requesting 9 V causes a disconnect loop.
+		 */
 		sink-pdos = <PDO_FIXED(5000, 3000,
 				       PDO_FIXED_DUAL_ROLE |
 				       PDO_FIXED_USB_COMM |
-				       PDO_FIXED_DATA_SWAP)
-			     PDO_VAR(5000, 9000, 3000)>;
+				       PDO_FIXED_DATA_SWAP)>;
 
 		ports {
 			#address-cells = <1>;
@@ -1062,6 +1066,7 @@
 	monitored-battery = <&battery>;
 	power-supplies = <&pm6150_typec>;
 	fuel-gauge = <&fuel_gauge>;
+	qcom,hvdcp-disable;
 	status = "okay";
 };
 
