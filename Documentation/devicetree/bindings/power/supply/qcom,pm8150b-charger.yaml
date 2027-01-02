@@ -58,6 +58,13 @@ properties:
       Optional external fuel gauge power supply extended with charge
       behaviour (inhibit-charge bypass) and charge limit controls.
 
+  qcom,hvdcp-disable:
+    type: boolean
+    description:
+      Disable Quick Charge (HVDCP) high-voltage negotiation and restrict
+      the USBIN adapter voltage window to 5 V on boards whose front-end
+      OVP trips above 5 V.
+
 required:
   - compatible
   - reg
