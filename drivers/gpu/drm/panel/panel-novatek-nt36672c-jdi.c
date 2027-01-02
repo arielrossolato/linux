@@ -428,13 +428,16 @@ static int nt36672c_jdi_probe(struct mipi_dsi_device *dsi)
 
 static void nt36672c_jdi_remove(struct mipi_dsi_device *dsi)
 {
+	struct nt36672c_jdi *ctx = mipi_dsi_get_drvdata(dsi);
 	int ret;
+
+	cancel_delayed_work_sync(&ctx->esd_work);
 
 	ret = mipi_dsi_detach(dsi);
 	if (ret < 0)
 		dev_err(&dsi->dev, "Failed to detach from DSI host: %d\n", ret);
 
-	/* panel teardown via devm action */
+	drm_panel_remove(&ctx->panel);
 }
 
 static const struct of_device_id nt36672c_jdi_of_match[] = {
