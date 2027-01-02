@@ -467,21 +467,29 @@ static int32_t nvt_bin_header_parser(struct device *dev, int hw_crc,
 				     uint8_t *partition_ptr, uint8_t ilm_dlm_num)
 {
 	uint8_t list = 0;
-	uint32_t pos = 0x00;
+	size_t pos = 0x00;
 	uint32_t end = 0x00;
-	uint8_t info_sec_num = 0;
+	size_t info_sec_num = 0;
 	uint8_t ovly_sec_num = 0;
 	uint8_t ovly_info = 0;
 	uint8_t partition;
 	struct nvt_ts_bin_map *bin_map;
 
-	/* Find the header size */
-	end = fwdata[0] + (fwdata[1] << 8) + (fwdata[2] << 16) + (fwdata[3] << 24);
-	pos = 0x30;	// info section start at 0x30 offset
-	while (pos < end) {
-		info_sec_num++;
-		pos += 0x10;	/* each header info is 16 bytes */
+	if (fwsize < 0x30) {
+		dev_err(dev, "firmware too small: %zu\n", fwsize);
+		return -EINVAL;
 	}
+
+	/* Find the header size */
+	end = get_unaligned_le32(fwdata);
+	if (end < 0x30 || end > fwsize) {
+		dev_err(dev, "invalid header size: 0x%x (fw size %zu)\n",
+			end, fwsize);
+		return -EINVAL;
+	}
+
+	pos = 0x30;	// info section start at 0x30 offset
+	info_sec_num = DIV_ROUND_UP((size_t)end - 0x30, 0x10);
 
 	/*
 	 * Find the DLM OVLY section
@@ -495,13 +503,18 @@ static int32_t nvt_bin_header_parser(struct device *dev, int hw_crc,
 	 * calculate all partition number
 	 * ilm_dlm_num (ILM & DLM) + ovly_sec_num + info_sec_num
 	 */
+	if (ilm_dlm_num + ovly_sec_num + info_sec_num > U8_MAX) {
+		dev_err(dev, "too many partitions\n");
+		return -EINVAL;
+	}
+
 	*partition_ptr = partition = ilm_dlm_num + ovly_sec_num + info_sec_num;
-	dev_dbg(dev, "ovly_info = %d, ilm_dlm_num = %d, ovly_sec_num = %d, info_sec_num = %d, partition = %d\n",
+	dev_dbg(dev, "ovly_info = %d, ilm_dlm_num = %d, ovly_sec_num = %d, info_sec_num = %zu, partition = %d\n",
 			ovly_info, ilm_dlm_num, ovly_sec_num, info_sec_num, partition);
 
 	/* allocated memory for header info */
-	*bin_map_ptr = bin_map = devm_kzalloc(dev,
-			(partition + 1) * sizeof(*bin_map), GFP_KERNEL);
+	*bin_map_ptr = bin_map = kzalloc((partition + 1) * sizeof(*bin_map),
+			GFP_KERNEL);
 	if (bin_map == NULL) {
 		dev_err(dev, "kzalloc for bin_map failed!\n");
 		return -ENOMEM;
@@ -539,6 +552,11 @@ static int32_t nvt_bin_header_parser(struct device *dev, int hw_crc,
 			/* others partition located at 0x30 offset */
 			pos = 0x30 + (0x10 * (list - ilm_dlm_num));
 
+			if (pos > fwsize || fwsize - pos < 0x10) {
+				dev_err(dev, "info header out of bounds\n");
+				return -EINVAL;
+			}
+
 			memcpy(&bin_map[list].sram_addr, &(fwdata[pos]), 4);
 			memcpy(&bin_map[list].size, &(fwdata[pos+4]), 4);
 			memcpy(&bin_map[list].bin_addr, &(fwdata[pos+8]), 4);
@@ -564,7 +582,13 @@ static int32_t nvt_bin_header_parser(struct device *dev, int hw_crc,
 		 */
 		if (list >= (ilm_dlm_num + info_sec_num)) {
 			/* overlay info located at DLM (list = 1) start addr */
-			pos = bin_map[1].bin_addr + (0x10 * (list - ilm_dlm_num - info_sec_num));
+			pos = bin_map[1].bin_addr +
+			      (0x10 * (list - ilm_dlm_num - info_sec_num));
+
+			if (pos > fwsize || fwsize - pos < 0x10) {
+				dev_err(dev, "overlay header out of bounds\n");
+				return -EINVAL;
+			}
 
 			memcpy(&bin_map[list].sram_addr, &(fwdata[pos]), 4);
 			memcpy(&bin_map[list].size, &(fwdata[pos+4]), 4);
@@ -576,17 +600,21 @@ static int32_t nvt_bin_header_parser(struct device *dev, int hw_crc,
 				return -EINVAL;
 			}
 
-			sprintf(bin_map[list].name, "Overlay-%d",
+			sprintf(bin_map[list].name, "Overlay-%zu",
 				list - ilm_dlm_num - info_sec_num);
 		}
 
 		/* BIN size error detect */
-		if ((bin_map[list].bin_addr + bin_map[list].size) > fwsize) {
-			dev_err(dev,
-				"access range (0x%08X to 0x%08X) is larger than bin size!\n",
-				bin_map[list].bin_addr,
-				bin_map[list].bin_addr + bin_map[list].size);
-			return -EINVAL;
+		if (bin_map[list].size) {
+			u64 end_off = (u64)bin_map[list].bin_addr +
+				      bin_map[list].size + 1;
+
+			if (end_off > fwsize) {
+				dev_err(dev,
+					"access range (0x%08X to 0x%08llX) is larger than bin size!\n",
+					bin_map[list].bin_addr, end_off);
+				return -EINVAL;
+			}
 		}
 
 		dev_dbg(dev,
@@ -674,8 +702,8 @@ static void _nt36xxx_boot_download_firmware(struct nt36xxx_ts *ts)
 	 *
 	 */
 	ts->fw_entry.size = fw_entry->size;
-	ts->fw_entry.data = devm_kmemdup(ts->dev, fw_entry->data,
-					 fw_entry->size, GFP_KERNEL | GFP_DMA);
+	ts->fw_entry.data = kmemdup(fw_entry->data, fw_entry->size,
+				    GFP_KERNEL | GFP_DMA);
 
 	release_firmware(fw_entry);
 
@@ -881,6 +909,17 @@ static void nt36xxx_disable_regulators(void *data)
 	regulator_bulk_disable(NT36XXX_NUM_SUPPLIES, ts->supplies);
 }
 
+static void nt36xxx_free_fw_buffers(void *data)
+{
+	struct nt36xxx_ts *ts = data;
+
+	kfree(ts->bin_map);
+	ts->bin_map = NULL;
+	kfree(ts->fw_entry.data);
+	ts->fw_entry.data = NULL;
+	ts->fw_entry.size = 0;
+}
+
 static int nt36xxx_input_dev_config(struct nt36xxx_ts *ts, const struct input_id *id)
 {
 	struct device *dev = ts->dev;
@@ -1076,8 +1115,15 @@ skip_regulators:
 		return ret;
 	}
 
+	ret = devm_add_action_or_reset(dev, nt36xxx_free_fw_buffers, ts);
+	if (ret)
+		return ret;
+
 	/* Set up delayed work for firmware download */
-	devm_delayed_work_autocancel(dev, &ts->work, nt36xxx_download_firmware);
+	ret = devm_delayed_work_autocancel(dev, &ts->work,
+					   nt36xxx_download_firmware);
+	if (ret)
+		return ret;
 
 	/* Schedule the delayed work */
 	schedule_delayed_work(&ts->work, 0);
@@ -1085,7 +1131,9 @@ skip_regulators:
 	/* If the device follows a DRM panel, configure panel follower */
 	if (drm_is_panel_follower(dev)) {
 		ts->panel_follower.funcs = &nt36xxx_panel_follower_funcs;
-		devm_drm_panel_add_follower(dev, &ts->panel_follower);
+		ret = devm_drm_panel_add_follower(dev, &ts->panel_follower);
+		if (ret)
+			return ret;
 	}
 
 	dev_info(dev, "Novatek touchscreen initialized\n");
