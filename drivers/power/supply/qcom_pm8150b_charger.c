@@ -82,6 +82,8 @@
 #define CHARGE_RCHG_SOC_THRESHOLD_CFG_REG	0x7D
 #define CHARGE_RCHG_SOC_THRESHOLD_CFG_MASK	GENMASK(7, 0)
 
+#define JEITA_EN_CFG_REG			0x90
+
 #define ICL_MAX_STATUS				0x106
 #define ICL_STATUS				0x107
 #define ICL_INPUT_CURRENT_LIMIT_MASK		GENMASK(7, 0)
@@ -151,10 +153,12 @@
 
 #define HVDCP_PULSE_COUNT_MAX			0x35b
 #define HVDCP_PULSE_COUNT_MAX_QC2_MASK		GENMASK(7, 6)
+#define HVDCP_PULSE_COUNT_MAX_QC2_5V		0x00
 #define HVDCP_PULSE_COUNT_MAX_QC2_9V		0x40
 
 #define USBIN_ADAPTER_ALLOW_CFG			0x360
 #define USBIN_ADAPTER_ALLOW_MASK		GENMASK(3, 0)
+#define USBIN_ADAPTER_ALLOW_5V			0x00
 #define USBIN_ADAPTER_ALLOW_5V_TO_12V		0x0c
 
 #define USBIN_OPTIONS_1_CFG			0x362
@@ -270,6 +274,12 @@
 #define SMB5_MAX_FCC_UA			3500000
 #define PM6150_MAX_FCC_UA		3000000
 #define SMB5_JEITA_SOFT_FCC_UA		1500000
+#define SMB5_JEITA_WARM_FCC_UA		1100000
+/* External fuel-gauge JEITA thresholds in tenths of a degree Celsius */
+#define SMB5_JEITA_COLD_DC		0
+#define SMB5_JEITA_COOL_DC		120
+#define SMB5_JEITA_WARM_DC		440
+#define SMB5_JEITA_HOT_DC		530
 #define SMB5_SUSPEND_CURRENT_UA		25000
 #define SMB5_CHG_LIMIT_AUTO_HYST	5
 
@@ -348,7 +358,12 @@ static const struct smb5_thermal_step smb5_thermal_table[] = {
  * @chg_tz:		Fallback thermal zone ("pm8150b-thermal")
  * @chg_psy:		Charger power supply instance
  * @has_typec_supply:	True when Type-C/PD is managed via DT power-supplies
+ * @hvdcp_disable:	True when DT disables HVDCP and caps USBIN to 5V
  * @charge_inhibited:	True when userspace selected inhibit-charge bypass mode
+ * @limit_hold:		True when charge limit threshold paused charging
+ * @jeita_inhibit:	True when external-gauge JEITA hard limit paused charging
+ * @start_thr:		SOC percentage to resume charging below end_thr
+ * @end_thr:		SOC percentage to pause charging (100 disables limit)
  * @plugin_jiffies:	Timestamp of latest USB plug-in edge
  * @user_fcc_ua:	Requested fast charge current limit before thermal derating
  * @max_fcc_ua:		Maximum battery fast charge current from DT
@@ -380,8 +395,10 @@ struct smb5_chip {
 	char *gauge_supplicant[1];
 
 	bool has_typec_supply;
+	bool hvdcp_disable;
 	bool charge_inhibited;
 	bool limit_hold;
+	bool jeita_inhibit;
 	u8 start_thr;
 	u8 end_thr;
 	unsigned long plugin_jiffies;
@@ -696,14 +713,32 @@ static int smb5_start_thr(const struct smb5_chip *chip)
 	return max_t(int, chip->end_thr - SMB5_CHG_LIMIT_AUTO_HYST, 0);
 }
 
+static int smb5_get_gauge_temp_dc(struct smb5_chip *chip, int *temp_dc)
+{
+	union power_supply_propval val;
+	int rc;
+
+	if (!chip->gauge)
+		return -ENODEV;
+
+	rc = power_supply_get_property_direct(chip->gauge,
+					      POWER_SUPPLY_PROP_TEMP, &val);
+	if (rc < 0)
+		return rc;
+
+	*temp_dc = val.intval;
+	return 0;
+}
+
 static void smb5_limit_eval_locked(struct smb5_chip *chip)
 {
 	union power_supply_propval cap;
 	bool hold = chip->limit_hold;
 
 	if (chip->end_thr >= 100 || !chip->gauge ||
-	    power_supply_get_property(chip->gauge, POWER_SUPPLY_PROP_CAPACITY,
-				      &cap) ||
+	    power_supply_get_property_direct(chip->gauge,
+					     POWER_SUPPLY_PROP_CAPACITY,
+					     &cap) ||
 	    cap.intval < 0 || cap.intval > 100) {
 		hold = false;
 	} else if (cap.intval >= chip->end_thr) {
@@ -721,7 +756,7 @@ static void smb5_limit_eval_locked(struct smb5_chip *chip)
 
 static bool smb5_inhibited_locked(const struct smb5_chip *chip)
 {
-	return chip->charge_inhibited || chip->limit_hold;
+	return chip->charge_inhibited || chip->limit_hold || chip->jeita_inhibit;
 }
 
 static int smb5_apply_fcc_locked(struct smb5_chip *chip)
@@ -758,10 +793,38 @@ static int smb5_apply_fcc_locked(struct smb5_chip *chip)
 	target_ua = min(chip->user_fcc_ua, chip->max_fcc_ua);
 	target_ua = min(target_ua, smb5_thermal_table[chip->thermal_level].fcc_ua);
 
-	if (!regmap_read(chip->regmap, chip->base + BATTERY_CHARGER_STATUS_7_REG,
-			 &stat7) &&
-	    (stat7 & (BAT_TEMP_STATUS_HOT_SOFT_BIT | BAT_TEMP_STATUS_COLD_SOFT_BIT)))
-		target_ua = min(target_ua, (u32)SMB5_JEITA_SOFT_FCC_UA);
+	if (chip->gauge) {
+		int batt_temp_dc;
+		bool jeita_inhibit = false;
+
+		if (!smb5_get_gauge_temp_dc(chip, &batt_temp_dc)) {
+			if (batt_temp_dc < SMB5_JEITA_COLD_DC ||
+			    batt_temp_dc >= SMB5_JEITA_HOT_DC)
+				jeita_inhibit = true;
+			else if (batt_temp_dc < SMB5_JEITA_COOL_DC)
+				target_ua = min_t(u32, target_ua,
+						  SMB5_JEITA_SOFT_FCC_UA);
+			else if (batt_temp_dc >= SMB5_JEITA_WARM_DC)
+				target_ua = min_t(u32, target_ua,
+						  SMB5_JEITA_WARM_FCC_UA);
+		} else {
+			target_ua = min_t(u32, target_ua,
+					  SMB5_JEITA_SOFT_FCC_UA);
+		}
+
+		if (jeita_inhibit != chip->jeita_inhibit) {
+			chip->jeita_inhibit = jeita_inhibit;
+			dev_info(chip->dev, "battery JEITA hard limit %s\n",
+				 jeita_inhibit ? "active, charging paused" :
+						 "cleared");
+		}
+	} else if (!regmap_read(chip->regmap,
+				chip->base + BATTERY_CHARGER_STATUS_7_REG,
+				&stat7) &&
+		   (stat7 & (BAT_TEMP_STATUS_HOT_SOFT_BIT |
+			     BAT_TEMP_STATUS_COLD_SOFT_BIT))) {
+		target_ua = min_t(u32, target_ua, SMB5_JEITA_SOFT_FCC_UA);
+	}
 
 	fcc_raw = target_ua / CURRENT_SCALE_FACTOR;
 	rc = regmap_update_bits(chip->regmap, chip->base + FAST_CHARGE_CURRENT_CFG,
@@ -868,14 +931,17 @@ static void smb5_status_change_work(struct work_struct *work)
 				   0);
 		regmap_update_bits(chip->regmap, chip->base + USBIN_ADAPTER_ALLOW_CFG,
 				   USBIN_ADAPTER_ALLOW_MASK,
-				   USBIN_ADAPTER_ALLOW_5V_TO_12V);
+				   chip->hvdcp_disable ?
+					   USBIN_ADAPTER_ALLOW_5V :
+					   USBIN_ADAPTER_ALLOW_5V_TO_12V);
 		regmap_write(chip->regmap, chip->base + USBIN_ADAPTER_ALLOW_OVERRIDE,
 			     FORCE_NULL);
 	} else {
 		regmap_update_bits(chip->regmap, chip->base + USBIN_AICL_OPTIONS_CFG,
 				   USBIN_AICL_EN_BIT | USBIN_AICL_PERIODIC_RERUN_EN_BIT,
 				   USBIN_AICL_EN_BIT | USBIN_AICL_PERIODIC_RERUN_EN_BIT);
-		if (charger_type == POWER_SUPPLY_USB_TYPE_DCP &&
+		if (!chip->hvdcp_disable &&
+		    charger_type == POWER_SUPPLY_USB_TYPE_DCP &&
 		    time_after_eq(jiffies,
 				  chip->plugin_jiffies +
 				  msecs_to_jiffies(SMB5_PD_SETTLE_MS))) {
@@ -886,7 +952,8 @@ static void smb5_status_change_work(struct work_struct *work)
 
 	smb5_set_current_limit(chip, current_ua);
 	smb5_apply_fcc_locked(chip);
-	poll_thermal = !smb5_inhibited_locked(chip) || chip->end_thr < 100;
+	poll_thermal = !smb5_inhibited_locked(chip) || chip->end_thr < 100 ||
+		       chip->jeita_inhibit;
 	mutex_unlock(&chip->lock);
 
 	if (poll_thermal)
@@ -903,7 +970,7 @@ static void smb5_thermal_work(struct work_struct *work)
 	struct smb5_chip *chip =
 		container_of(work, struct smb5_chip, thermal_work.work);
 	int usb_online = 0, prev_lvl;
-	bool prev_hold, keep_polling;
+	bool prev_hold, prev_jeita, keep_polling;
 
 	if (smb5_get_prop_usb_online(chip, &usb_online) < 0 || !usb_online)
 		return;
@@ -915,11 +982,14 @@ static void smb5_thermal_work(struct work_struct *work)
 	}
 	prev_lvl = chip->thermal_level;
 	prev_hold = chip->limit_hold;
+	prev_jeita = chip->jeita_inhibit;
 	smb5_apply_fcc_locked(chip);
-	keep_polling = !smb5_inhibited_locked(chip) || chip->end_thr < 100;
+	keep_polling = !smb5_inhibited_locked(chip) || chip->end_thr < 100 ||
+		       chip->jeita_inhibit;
 	mutex_unlock(&chip->lock);
 
-	if (chip->thermal_level != prev_lvl || chip->limit_hold != prev_hold)
+	if (chip->thermal_level != prev_lvl || chip->limit_hold != prev_hold ||
+	    chip->jeita_inhibit != prev_jeita)
 		power_supply_changed(chip->chg_psy);
 
 	if (keep_polling)
@@ -1021,6 +1091,29 @@ static int smb5_get_prop_health(struct smb5_chip *chip, int *val)
 	if (stat & CHARGER_ERROR_STATUS_BAT_OV_BIT)
 		dev_err(chip->dev, "battery over-voltage\n");
 
+	if (chip->gauge) {
+		int batt_temp_dc;
+
+		rc = smb5_get_gauge_temp_dc(chip, &batt_temp_dc);
+		if (rc < 0) {
+			*val = POWER_SUPPLY_HEALTH_UNKNOWN;
+			return 0;
+		}
+
+		if (batt_temp_dc < SMB5_JEITA_COLD_DC)
+			*val = POWER_SUPPLY_HEALTH_COLD;
+		else if (batt_temp_dc >= SMB5_JEITA_HOT_DC)
+			*val = POWER_SUPPLY_HEALTH_OVERHEAT;
+		else if (batt_temp_dc < SMB5_JEITA_COOL_DC)
+			*val = POWER_SUPPLY_HEALTH_COOL;
+		else if (batt_temp_dc >= SMB5_JEITA_WARM_DC)
+			*val = POWER_SUPPLY_HEALTH_WARM;
+		else
+			*val = POWER_SUPPLY_HEALTH_GOOD;
+
+		return 0;
+	}
+
 	rc = regmap_read(chip->regmap, chip->base + BATTERY_CHARGER_STATUS_7_REG,
 			 &stat);
 	if (rc < 0) {
@@ -1044,7 +1137,8 @@ static int smb5_get_prop_health(struct smb5_chip *chip, int *val)
 
 static int smb5_get_charge_behaviour(struct smb5_chip *chip, int *val)
 {
-	if (chip->limit_hold && !chip->charge_inhibited) {
+	if ((chip->limit_hold || chip->jeita_inhibit) &&
+	    !chip->charge_inhibited) {
 		*val = POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
 		return 0;
 	}
@@ -1082,7 +1176,8 @@ static int smb5_set_charge_behaviour(struct smb5_chip *chip, int val)
 	mutex_lock(&chip->lock);
 	chip->charge_inhibited = inhibit;
 	rc = smb5_apply_fcc_locked(chip);
-	keep_polling = !smb5_inhibited_locked(chip) || chip->end_thr < 100;
+	keep_polling = !smb5_inhibited_locked(chip) || chip->end_thr < 100 ||
+		       chip->jeita_inhibit;
 	mutex_unlock(&chip->lock);
 	if (rc < 0)
 		return rc;
@@ -1428,8 +1523,43 @@ static int smb5_init_hw(struct smb5_chip *chip)
 			return rc;
 	}
 
-	return smb5_write_seq(chip, smb5_init_seq, ARRAY_SIZE(smb5_init_seq),
-			      "init");
+	rc = smb5_write_seq(chip, smb5_init_seq, ARRAY_SIZE(smb5_init_seq),
+			    "init");
+	if (rc < 0)
+		return rc;
+
+	if (chip->hvdcp_disable) {
+		rc = regmap_update_bits(chip->regmap,
+					chip->base + HVDCP_PULSE_COUNT_MAX,
+					HVDCP_PULSE_COUNT_MAX_QC2_MASK,
+					HVDCP_PULSE_COUNT_MAX_QC2_5V);
+		if (rc < 0)
+			return dev_err_probe(chip->dev, rc,
+					     "Couldn't cap HVDCP pulse count\n");
+
+		rc = regmap_update_bits(chip->regmap,
+					chip->base + USBIN_ADAPTER_ALLOW_CFG,
+					USBIN_ADAPTER_ALLOW_MASK,
+					USBIN_ADAPTER_ALLOW_5V);
+		if (rc < 0)
+			return dev_err_probe(chip->dev, rc,
+					     "Couldn't set 5V-only adapter window\n");
+	}
+
+	if (chip->gauge) {
+		/*
+		 * External fuel-gauge boards leave PMIC BAT_THERM unwired;
+		 * disable hardware JEITA compensation and evaluate JEITA from
+		 * the fuel gauge temperature instead.
+		 */
+		rc = regmap_write(chip->regmap, chip->base + JEITA_EN_CFG_REG,
+				  0);
+		if (rc < 0)
+			return dev_err_probe(chip->dev, rc,
+					     "Couldn't disable hardware JEITA\n");
+	}
+
+	return 0;
 }
 
 static int smb5_init_irq(struct smb5_chip *chip, int *irq, const char *name,
@@ -1510,7 +1640,8 @@ static int smb5_gauge_ext_set(struct power_supply *psy,
 			chip->end_thr = val->intval;
 			rc = smb5_apply_fcc_locked(chip);
 			keep_polling = !smb5_inhibited_locked(chip) ||
-				       chip->end_thr < 100;
+				       chip->end_thr < 100 ||
+				       chip->jeita_inhibit;
 		}
 		mutex_unlock(&chip->lock);
 		break;
@@ -1522,7 +1653,8 @@ static int smb5_gauge_ext_set(struct power_supply *psy,
 			chip->start_thr = val->intval;
 			rc = smb5_apply_fcc_locked(chip);
 			keep_polling = !smb5_inhibited_locked(chip) ||
-				       chip->end_thr < 100;
+				       chip->end_thr < 100 ||
+				       chip->jeita_inhibit;
 		}
 		mutex_unlock(&chip->lock);
 		break;
@@ -1600,6 +1732,8 @@ static int smb5_probe(struct platform_device *pdev)
 	mutex_init(&chip->lock);
 	chip->has_typec_supply = of_property_present(chip->dev->of_node,
 						     "power-supplies");
+	chip->hvdcp_disable = of_property_present(chip->dev->of_node,
+						  "qcom,hvdcp-disable");
 	chip->plugin_jiffies = jiffies;
 
 	if (of_property_present(chip->dev->of_node, "fuel-gauge")) {
@@ -1768,7 +1902,7 @@ static int smb5_probe(struct platform_device *pdev)
 	if (rc < 0)
 		return rc;
 
-	rc = dev_pm_set_wake_irq(chip->dev, chip->cable_irq);
+	rc = devm_pm_set_wake_irq(chip->dev, chip->cable_irq);
 	if (rc < 0)
 		return dev_err_probe(chip->dev, rc, "Couldn't set wake irq\n");
 
